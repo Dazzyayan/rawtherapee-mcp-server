@@ -787,6 +787,7 @@ def _apply_parameters_to_spot(
     parameters: dict[str, Any],
     strength: int = 100,
     color_scope: int | None = None,
+    has_tonal_color_mask: bool = False,
 ) -> set[str]:
     """Apply high-level parameters to a spot's PP3 key dict.
 
@@ -828,7 +829,13 @@ def _apply_parameters_to_spot(
         elif module == "blur":
             defaults[f"BlMethod_{i}"] = "nois"
 
-    effective_scope = 100 if color_scope is None else int(_clamp(color_scope, 0, 100))
+    # When tonal/color curve masks (Ena*Mask=true) are active, RT 5.13 evaluates
+    # per-module Sensi* against the mask-altered image; setting module Sensi* to
+    # 100 prevents the module from rejecting mask-selected bright/dark pixels while
+    # Colorscope_{i} still enforces spot-level deltaE similarity.
+    effective_scope = (
+        100 if (color_scope is None or has_tonal_color_mask) else int(_clamp(color_scope, 0, 100))
+    )
     for module in enabled_modules:
         scope_template = _MODULE_SCOPE_KEYS.get(module)
         if scope_template:
@@ -846,16 +853,26 @@ def _apply_tonal_color_masks(
     chroma_range: dict[str, int] | None = None,
     hue_range: dict[str, int] | None = None,
 ) -> None:
-    """Wire luminance, chroma, and hue mask curves onto all active modules."""
-    active_count = sum(1 for r in (luminance_range, chroma_range, hue_range) if r is not None)
-    if active_count == 0:
+    """Wire luminance, chroma, and hue mask curves onto active maskable modules."""
+    if luminance_range is None and chroma_range is None and hue_range is None:
         return
 
-    # When combining multiple curve masks on the same module, RT accumulates
-    # mask luminance additively; scaling curve depth by 1/N with Lowthres=85
-    # keeps the intersection selective without rejecting valid dual-masked pixels.
-    active_y = 0.0 if active_count == 1 else round(1.0 - 1.0 / active_count, 4)
-    low_thres = "50" if active_count == 1 else "85"
+    # Luminance and hue curves modulate mask luminance evaluated by Recothres*=2.
+    # Keep Blendmask*=0 because Blendmask>0 adds raw mask pixels onto the image.
+    luma_hue_count = sum(1 for r in (luminance_range, hue_range) if r is not None)
+    if luma_hue_count == 2:
+        active_y = 0.5
+        low_thres = "85"
+        reco = "2"
+    elif luma_hue_count == 1:
+        active_y = 0.0
+        low_thres = "50"
+        reco = "2"
+    else:
+        # Chroma-only mask refines shape detection without luminance recovery clipping
+        active_y = 0.0
+        low_thres = "12"
+        reco = "1"
 
     ll_curve = (
         luminance_range_to_curve(
@@ -874,7 +891,7 @@ def _apply_tonal_color_masks(
             chroma_range.get("upper", 100),
             chroma_range.get("lower_transition", 15),
             chroma_range.get("upper_transition", 15),
-            active_y=active_y,
+            active_y=0.0,
         )
         if chroma_range is not None
         else _FLAT_CURVE_FULL
@@ -892,7 +909,6 @@ def _apply_tonal_color_masks(
     )
 
     i = str(index)
-    # Apply to active modules (or exposure if none had maskable modules)
     target_modules = [m for m in enabled_modules if m in _MODULE_MASK_KEYS]
     if not target_modules:
         target_modules = ["exposure"]
@@ -903,9 +919,8 @@ def _apply_tonal_color_masks(
         defaults[ll_t.replace("{i}", i)] = ll_curve
         defaults[cc_t.replace("{i}", i)] = cc_curve
         defaults[hh_t.replace("{i}", i)] = hh_curve
-        if chroma_range is not None:
-            defaults[blend_t.replace("{i}", i)] = "100"
-        defaults[reco_t.replace("{i}", i)] = "2"
+        defaults[blend_t.replace("{i}", i)] = "0"
+        defaults[reco_t.replace("{i}", i)] = reco
         defaults[lo_t.replace("{i}", i)] = low_thres
         defaults[hi_t.replace("{i}", i)] = "100"
 
@@ -999,65 +1014,64 @@ def add_spot(
         color_scope=100,
         strength=strength,
         spot_name=name,
+        _split_modules=False,
     )
 
 
-def add_masked_spot(
+def _group_parameters_by_maskable_module(parameters: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Partition parameters into groups with at most one maskable module per group.
+
+    RT 5.13 corrupts output (solid black-blue) if two or more ``Ena*Mask_i=true``
+    modules are active on the same spot. Non-maskable parameters (sharpening,
+    blur/denoise) are merged into the first group.
+    """
+    grouped: dict[str, dict[str, Any]] = {}
+    unmasked: dict[str, Any] = {}
+
+    for param_name, value in parameters.items():
+        if param_name in _HSL_CURVE_PARAMS:
+            grouped.setdefault("color", {})[param_name] = value
+            continue
+        mapping = _PARAM_MAP.get(param_name)
+        if mapping is None:
+            unmasked[param_name] = value
+            continue
+        _key_t, _ena_t, module = mapping
+        if module in _MODULE_MASK_KEYS:
+            grouped.setdefault(module, {})[param_name] = value
+        else:
+            unmasked[param_name] = value
+
+    if not grouped:
+        return [("spot", dict(parameters))]
+
+    groups = list(grouped.items())
+    if unmasked:
+        first_mod, first_params = groups[0]
+        groups[0] = (first_mod, {**first_params, **unmasked})
+    return groups
+
+
+def _write_single_masked_spot(
     profile: PP3Profile,
     parameters: dict[str, Any],
     *,
-    shape: str = "ellipse",
-    center_x: float | None = None,
-    center_y: float | None = None,
-    radius_x: float | None = None,
-    radius_y: float | None = None,
-    feather: int = 25,
-    transition: int = 60,
-    color_scope: int = 30,
-    luminance_range: dict[str, int] | None = None,
-    chroma_range: dict[str, int] | None = None,
-    hue_range: dict[str, int] | None = None,
-    strength: int = 100,
-    spot_name: str | None = None,
+    shape_norm: str,
+    has_spatial: bool,
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    feather: int,
+    transition: int,
+    color_scope: int,
+    luminance_range: dict[str, int] | None,
+    chroma_range: dict[str, int] | None,
+    hue_range: dict[str, int] | None,
+    strength: int,
+    spot_name: str | None,
 ) -> int:
-    """Add a spatially and/or tonally/color-masked Locallab spot to a PP3 profile.
-
-    When all spatial parameters (``center_x``, ``center_y``, ``radius_x``,
-    ``radius_y``) are ``None``, creates a full-frame spot (``SpotMethod=full``).
-    When any spatial parameter is provided, creates a normal spatial spot
-    (``SpotMethod=norm``) with normalized image coordinates in ``[0.0, 1.0]``.
-    """
-    shape_norm = shape.strip().lower()
-    if shape_norm not in {"ellipse", "rectangle"}:
-        msg = f"Invalid shape: {shape!r}. Use 'ellipse' or 'rectangle'."
-        raise ValueError(msg)
-
-    if not (0 <= feather <= 100):
-        msg = f"feather must be between 0 and 100, got {feather}"
-        raise ValueError(msg)
-    if not (0 <= transition <= 100):
-        msg = f"transition must be between 0 and 100, got {transition}"
-        raise ValueError(msg)
-    if not (0 <= color_scope <= 100):
-        msg = f"color_scope must be between 0 and 100, got {color_scope}"
-        raise ValueError(msg)
-    if not (0 <= strength <= 100):
-        msg = f"strength must be between 0 and 100, got {strength}"
-        raise ValueError(msg)
-
-    has_spatial = any(v is not None for v in (center_x, center_y, radius_x, radius_y))
-    if has_spatial:
-        cx = 0.5 if center_x is None else float(center_x)
-        cy = 0.5 if center_y is None else float(center_y)
-        rx = 0.25 if radius_x is None else float(radius_x)
-        ry = 0.25 if radius_y is None else float(radius_y)
-        if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
-            msg = f"center_x and center_y must be in [0.0, 1.0], got ({cx}, {cy})"
-            raise ValueError(msg)
-        if not (0.0 < rx <= 1.0 and 0.0 < ry <= 1.0):
-            msg = f"radius_x and radius_y must be in (0.0, 1.0], got ({rx}, {ry})"
-            raise ValueError(msg)
-
+    """Write a single Locallab spot to ``profile`` and return its index."""
     count = get_spot_count(profile)
     new_index = count
     i = str(new_index)
@@ -1088,12 +1102,14 @@ def add_masked_spot(
         defaults[f"Deltae_{i}"] = "false"
         effective_scope = 100
 
+    has_tonal_color_mask = any(r is not None for r in (luminance_range, chroma_range, hue_range))
     enabled_modules = _apply_parameters_to_spot(
         defaults,
         new_index,
         parameters,
         strength=strength,
         color_scope=effective_scope,
+        has_tonal_color_mask=has_tonal_color_mask,
     )
 
     _apply_tonal_color_masks(
@@ -1113,6 +1129,123 @@ def add_masked_spot(
     profile.set("Locallab", "Selspot", str(new_index))
 
     return new_index
+
+
+def add_masked_spot(
+    profile: PP3Profile,
+    parameters: dict[str, Any],
+    *,
+    shape: str = "ellipse",
+    center_x: float | None = None,
+    center_y: float | None = None,
+    radius_x: float | None = None,
+    radius_y: float | None = None,
+    feather: int = 25,
+    transition: int = 60,
+    color_scope: int = 30,
+    luminance_range: dict[str, int] | None = None,
+    chroma_range: dict[str, int] | None = None,
+    hue_range: dict[str, int] | None = None,
+    strength: int = 100,
+    spot_name: str | None = None,
+    _split_modules: bool = True,
+) -> int:
+    """Add a spatially and/or tonally/color-masked Locallab spot to a PP3 profile.
+
+    When all spatial parameters (``center_x``, ``center_y``, ``radius_x``,
+    ``radius_y``) are ``None``, creates a full-frame spot (``SpotMethod=full``).
+    When any spatial parameter is provided, creates a normal spatial spot
+    (``SpotMethod=norm``) with normalized image coordinates in ``[0.0, 1.0]``.
+
+    When tonal/color curve masks are provided and ``parameters`` spans multiple
+    maskable RT modules (e.g. ``color`` + ``shadhigh`` or ``exposure`` + ``color``),
+    automatically splits into separate single-module spots sharing the same masks
+    to avoid RawTherapee 5.13's multi-mask collision bug, and returns the primary
+    (first) spot index.
+    """
+    shape_norm = shape.strip().lower()
+    if shape_norm not in {"ellipse", "rectangle"}:
+        msg = f"Invalid shape: {shape!r}. Use 'ellipse' or 'rectangle'."
+        raise ValueError(msg)
+
+    if not (0 <= feather <= 100):
+        msg = f"feather must be between 0 and 100, got {feather}"
+        raise ValueError(msg)
+    if not (0 <= transition <= 100):
+        msg = f"transition must be between 0 and 100, got {transition}"
+        raise ValueError(msg)
+    if not (0 <= color_scope <= 100):
+        msg = f"color_scope must be between 0 and 100, got {color_scope}"
+        raise ValueError(msg)
+    if not (0 <= strength <= 100):
+        msg = f"strength must be between 0 and 100, got {strength}"
+        raise ValueError(msg)
+
+    has_spatial = any(v is not None for v in (center_x, center_y, radius_x, radius_y))
+    cx = 0.5 if center_x is None else float(center_x)
+    cy = 0.5 if center_y is None else float(center_y)
+    rx = 0.25 if radius_x is None else float(radius_x)
+    ry = 0.25 if radius_y is None else float(radius_y)
+    if has_spatial:
+        if not (0.0 <= cx <= 1.0 and 0.0 <= cy <= 1.0):
+            msg = f"center_x and center_y must be in [0.0, 1.0], got ({cx}, {cy})"
+            raise ValueError(msg)
+        if not (0.0 < rx <= 1.0 and 0.0 < ry <= 1.0):
+            msg = f"radius_x and radius_y must be in (0.0, 1.0], got ({rx}, {ry})"
+            raise ValueError(msg)
+
+    has_tonal_color_mask = any(r is not None for r in (luminance_range, chroma_range, hue_range))
+    module_groups = (
+        _group_parameters_by_maskable_module(parameters)
+        if (_split_modules and has_tonal_color_mask)
+        else []
+    )
+
+    if len(module_groups) <= 1:
+        return _write_single_masked_spot(
+            profile,
+            parameters,
+            shape_norm=shape_norm,
+            has_spatial=has_spatial,
+            cx=cx,
+            cy=cy,
+            rx=rx,
+            ry=ry,
+            feather=feather,
+            transition=transition,
+            color_scope=color_scope,
+            luminance_range=luminance_range,
+            chroma_range=chroma_range,
+            hue_range=hue_range,
+            strength=strength,
+            spot_name=spot_name,
+        )
+
+    base_name = spot_name or f"Masked spot {get_spot_count(profile)}"
+    first_index = -1
+    for group_idx, (mod_name, group_params) in enumerate(module_groups):
+        label = base_name if group_idx == 0 else f"{base_name} ({mod_name})"
+        idx = _write_single_masked_spot(
+            profile,
+            group_params,
+            shape_norm=shape_norm,
+            has_spatial=has_spatial,
+            cx=cx,
+            cy=cy,
+            rx=rx,
+            ry=ry,
+            feather=feather,
+            transition=transition,
+            color_scope=color_scope,
+            luminance_range=luminance_range,
+            chroma_range=chroma_range,
+            hue_range=hue_range,
+            strength=strength,
+            spot_name=label,
+        )
+        if first_index == -1:
+            first_index = idx
+    return first_index
 
 
 def _read_spot_mask_curve(profile: PP3Profile, index: int, curve_kind: str) -> str | None:
@@ -1384,6 +1517,12 @@ def update_spot(
     if enabled is not None:
         profile.set("Locallab", f"Activ_{i}", "true" if enabled else "false")
 
+    has_existing_mask = any(
+        profile.get("Locallab", ena_t.replace("{i}", i), "false") == "true"
+        for ena_t, *_rest in _MODULE_MASK_KEYS.values()
+    )
+    has_any_mask = has_existing_mask or any(r is not None for r in (luminance_range, chroma_range, hue_range))
+
     spot_keys: dict[str, str] = {}
     if parameters is not None:
         effective_strength = strength if strength is not None else 100
@@ -1393,7 +1532,14 @@ def update_spot(
             scope = 100
         if profile.get("Locallab", f"SpotMethod_{i}", "full") == "full":
             scope = 100
-        _apply_parameters_to_spot(spot_keys, index, parameters, effective_strength, color_scope=scope)
+        _apply_parameters_to_spot(
+            spot_keys,
+            index,
+            parameters,
+            effective_strength,
+            color_scope=scope,
+            has_tonal_color_mask=has_any_mask,
+        )
         for key, value in spot_keys.items():
             profile.set("Locallab", key, value)
 

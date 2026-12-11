@@ -1584,7 +1584,8 @@ class TestAddMaskedAdjustment:
         )
         assert "error" not in result
         assert result["spot_index"] == 0
-        assert result["total_spots"] == 1
+        assert result["spot_indices"] == [0, 1, 2]
+        assert result["total_spots"] == 3
         assert result["spatial_mask"]["shape"] == "ellipse"
         assert result["spatial_mask"]["center_y"] == 0.25
         assert result["luminance_range"] is not None

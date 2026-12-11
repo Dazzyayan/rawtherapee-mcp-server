@@ -2319,6 +2319,7 @@ async def add_masked_adjustment(
     profile = PP3Profile()
     try:
         profile.load(path)
+        before_count = get_spot_count(profile)
         idx = add_masked_spot(
             profile,
             parameters=parameters,
@@ -2345,17 +2346,19 @@ async def add_masked_adjustment(
     except (ValueError, OSError, RuntimeError) as exc:
         return {"error": str(exc)}
 
+    after_count = get_spot_count(profile)
     spot_info = read_spot(profile, idx)
     return {
         "profile_path": str(out_path),
         "spot_index": idx,
+        "spot_indices": list(range(before_count, after_count)),
         "spot_name": spot_info["name"] if spot_info else spot_name,
         "spatial_mask": spot_info.get("spatial_mask") if spot_info else None,
         "luminance_range": spot_info.get("luminance_range") if spot_info else None,
         "chroma_range": spot_info.get("chroma_range") if spot_info else None,
         "hue_range": spot_info.get("hue_range") if spot_info else None,
         "parameters_applied": parameters,
-        "total_spots": get_spot_count(profile),
+        "total_spots": after_count,
     }
 
 

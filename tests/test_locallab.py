@@ -709,7 +709,8 @@ class TestAddMaskedSpot:
         assert profile.get("Locallab", "Curvactiv_0") == "true"
         assert profile.get("Locallab", "QualityCurveMethod_0") == "norm"
         assert profile.get("Locallab", "EnaColorMask_0") == "true"
-        assert profile.get("Locallab", "Blendmaskcol_0") == "100"
+        assert profile.get("Locallab", "Blendmaskcol_0") == "0"
+        assert profile.get("Locallab", "Sensi_0") == "100"
         assert profile.get("Locallab", "Recothresc_0") == "2"
         assert profile.get("Locallab", "Lowthresc_0") == "85"
 
@@ -784,3 +785,34 @@ class TestAddMaskedSpot:
         assert len(overlay_bytes) > 100
         assert len(gray_bytes) > 100
         assert overlay_bytes != gray_bytes
+
+    def test_multi_module_with_tonal_mask_splits_cleanly(self):
+        """Never enable Ena*Mask on 2+ modules of the same spot in RT 5.13."""
+        profile = PP3Profile()
+        idx = add_masked_spot(
+            profile,
+            parameters={"lightness": 10, "contrast": 18, "chroma": -24, "highlights": 22},
+            center_x=0.57,
+            center_y=0.22,
+            radius_x=0.14,
+            radius_y=0.11,
+            color_scope=38,
+            luminance_range={"lower": 68, "upper": 100, "lower_transition": 14, "upper_transition": 0},
+            chroma_range={"lower": 0, "upper": 26, "lower_transition": 0, "upper_transition": 10},
+            spot_name="Plume polish",
+        )
+        assert idx == 0
+        assert get_spot_count(profile) == 2
+
+        mask_flags = ("EnaExpMask_", "EnaColorMask_", "EnaSHMask_", "EnavibMask_")
+        for spot_i in range(2):
+            enabled_masks = [
+                flag for flag in mask_flags if profile.get("Locallab", f"{flag}{spot_i}", "false") == "true"
+            ]
+            assert len(enabled_masks) == 1
+            assert profile.get("Locallab", f"Colorscope_{spot_i}") == "38"
+
+        assert profile.get("Locallab", "Sensi_0") == "100"
+        assert profile.get("Locallab", "Blendmaskcol_0") == "0"
+        assert profile.get("Locallab", "sensihs_1") == "100"
+        assert profile.get("Locallab", "BlendmaskSH_1") == "0"
