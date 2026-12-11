@@ -10,6 +10,7 @@ from PIL import Image as PILImage
 
 from rawtherapee_mcp.server import (
     add_luminance_adjustment,
+    add_masked_adjustment,
     adjust_crop_position,
     adjust_local_spot,
     adjust_profile,
@@ -29,6 +30,7 @@ from rawtherapee_mcp.server import (
     preview_before_after,
     preview_exposure_bracket,
     preview_raw,
+    preview_spot_mask,
     preview_white_balance,
     process_raw,
     read_exif,
@@ -1551,3 +1553,116 @@ class TestWriteScope:
         cli.assert_not_called()
         assert "error" in result
         assert not outside.exists()
+
+
+class TestAddMaskedAdjustment:
+    """Tests for add_masked_adjustment MCP tool."""
+
+    async def test_spatial_and_hsl_highlights(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "masked.pp3"
+        pp3.write_text("[Version]\nAppVersion=5.13\n")
+
+        result = await add_masked_adjustment(
+            mock_ctx,
+            str(pp3),
+            parameters={
+                "exposure": -0.3,
+                "highlights": 40,
+                "hsl_lightness": {"blue": -0.25},
+                "hsl_chroma": {"blue": 0.2},
+                "hue_shift": {"blue": 0.05},
+            },
+            shape="ellipse",
+            center_x=0.5,
+            center_y=0.25,
+            radius_x=0.45,
+            radius_y=0.2,
+            color_scope=40,
+            luminance_range={"lower": 45, "upper": 95},
+            hue_range={"lower": 195, "upper": 240},
+            spot_name="Sky polish",
+        )
+        assert "error" not in result
+        assert result["spot_index"] == 0
+        assert result["total_spots"] == 1
+        assert result["spatial_mask"]["shape"] == "ellipse"
+        assert result["spatial_mask"]["center_y"] == 0.25
+        assert result["luminance_range"] is not None
+        assert result["hue_range"] is not None
+
+    async def test_masked_adjustment_save_as_and_write_scope(self, mock_ctx, tmp_dirs, tmp_path):
+        pp3 = tmp_dirs["output"] / "src.pp3"
+        pp3.write_text("[Version]\nAppVersion=5.13\n")
+        out = tmp_dirs["output"] / "dst.pp3"
+        outside = tmp_path / "escape.pp3"
+
+        ok = await add_masked_adjustment(
+            mock_ctx,
+            str(pp3),
+            parameters={"warmth": 100},
+            save_as=str(out),
+        )
+        assert ok["profile_path"] == str(out)
+        assert out.is_file()
+
+        blocked = await add_masked_adjustment(
+            mock_ctx,
+            str(pp3),
+            parameters={"warmth": 100},
+            save_as=str(outside),
+        )
+        assert "error" in blocked
+        assert not outside.exists()
+
+    async def test_masked_adjustment_invalid_params(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "bad.pp3"
+        pp3.write_text("[Version]\nAppVersion=5.13\n")
+        res = await add_masked_adjustment(
+            mock_ctx,
+            str(pp3),
+            parameters={"exposure": 0.2},
+            shape="hexagon",
+        )
+        assert "error" in res
+
+
+class TestPreviewSpotMask:
+    """Tests for preview_spot_mask MCP tool."""
+
+    async def test_preview_spot_mask_overlay_and_grayscale(self, mock_ctx, tmp_dirs):
+        img_path = tmp_dirs["output"] / "scene.jpg"
+        PILImage.new("RGB", (160, 120), (30, 110, 210)).save(img_path)
+
+        pp3 = tmp_dirs["output"] / "spot.pp3"
+        pp3.write_text("[Version]\nAppVersion=5.13\n")
+        await add_masked_adjustment(
+            mock_ctx,
+            str(pp3),
+            parameters={"exposure": -0.3},
+            center_x=0.5,
+            center_y=0.4,
+            radius_x=0.35,
+            radius_y=0.25,
+            luminance_range={"lower": 20, "upper": 90},
+            spot_name="Center mask",
+        )
+
+        res_overlay = await preview_spot_mask(mock_ctx, str(img_path), str(pp3), spot_index=0, overlay=True)
+        assert isinstance(res_overlay, ToolResult)
+        assert res_overlay.structured_content["success"] is True
+        assert res_overlay.structured_content["overlay"] is True
+        assert len(res_overlay.content) == 2
+
+        res_gray = await preview_spot_mask(mock_ctx, str(img_path), str(pp3), spot_index=0, overlay=False)
+        assert isinstance(res_gray, ToolResult)
+        assert res_gray.structured_content["overlay"] is False
+
+    async def test_preview_spot_mask_missing_spot(self, mock_ctx, tmp_dirs):
+        img_path = tmp_dirs["output"] / "scene.jpg"
+        PILImage.new("RGB", (60, 60), (100, 100, 100)).save(img_path)
+        pp3 = tmp_dirs["output"] / "empty.pp3"
+        pp3.write_text("[Version]\nAppVersion=5.13\n")
+
+        res = await preview_spot_mask(mock_ctx, str(img_path), str(pp3), spot_index=0)
+        assert isinstance(res, dict)
+        assert "error" in res

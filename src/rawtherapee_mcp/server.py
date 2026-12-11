@@ -40,11 +40,14 @@ from rawtherapee_mcp.histogram import compute_histogram, render_histogram_svg
 from rawtherapee_mcp.image_utils import generate_thumbnail
 from rawtherapee_mcp.lensfun import check_lens_support as _check_lens_support
 from rawtherapee_mcp.locallab import (
+    add_masked_spot,
     add_spot,
     apply_preset,
     get_spot_count,
+    get_spot_mask_curves,
     read_spot,
     remove_spot,
+    render_spot_mask_preview,
     update_spot,
 )
 from rawtherapee_mcp.locallab import (
@@ -2256,6 +2259,184 @@ async def add_luminance_adjustment(
         "parameters_applied": parameters,
         "total_spots": get_spot_count(profile),
     }
+
+
+@mcp.tool()
+async def add_masked_adjustment(
+    ctx: Context,
+    profile_path: str,
+    parameters: dict[str, Any],
+    shape: str = "ellipse",
+    center_x: float | None = None,
+    center_y: float | None = None,
+    radius_x: float | None = None,
+    radius_y: float | None = None,
+    feather: int = 25,
+    transition: int = 60,
+    color_scope: int = 30,
+    luminance_range: dict[str, int] | None = None,
+    chroma_range: dict[str, int] | None = None,
+    hue_range: dict[str, int] | None = None,
+    strength: int = 100,
+    spot_name: str | None = None,
+    save_as: str | None = None,
+) -> dict[str, Any]:
+    """Add a spatially and/or tonally/color-masked local adjustment to a PP3 profile.
+
+    Supports combining an optional spatial shape (ellipse/rectangle in normalized
+    [0.0, 1.0] coordinates, or full-frame when spatial bounds are omitted) with
+    optional luminance, chroma, and hue masks, plus full HSL & Highlights controls.
+
+    Spatial parameters (omit all four for full-frame):
+    - shape: "ellipse" (default) or "rectangle"
+    - center_x, center_y: normalized center (0.0=left/top, 1.0=right/bottom)
+    - radius_x, radius_y: normalized half-width / half-height in (0.0, 1.0]
+    - feather: edge feather (0-100, default 25)
+    - transition: boundary transition softness (0-100, default 60)
+    - color_scope: RT deltaE color-similarity scope (0-100, default 30; 100=ignore color)
+
+    Tonal/color masks (all optional, combinable):
+    - luminance_range: {"lower": 0-100, "upper": 0-100, "lower_transition": 0-100, "upper_transition": 0-100}
+    - chroma_range: {"lower": 0-100, "upper": 0-100, "lower_transition": 0-100, "upper_transition": 0-100}
+    - hue_range: {"lower": 0-360, "upper": 0-360, "lower_transition": 0-180, "upper_transition": 0-180}
+
+    parameters:
+    - Exposure & Highlights: exposure, highlight_compression, highlight_compression_threshold,
+      highlights, shadows, black, highlights_tonal_width, shadows_tonal_width, sh_radius
+    - Color & HSL: lightness (or brightness), contrast, chroma, saturation, pastels, saturated,
+      warmth (or white_balance_shift), hue_shift (HHCurve), hsl_lightness (LHCurve), hsl_chroma (CHCurve)
+      (HSL curve values accept a uniform float shift, hue-band dict like {"blue": -0.2}, or control points)
+    - Detail: sharpening, denoise_luma, denoise_chroma
+
+    Params: profile_path, parameters, shape, center_x, center_y, radius_x, radius_y,
+    feather, transition, color_scope, luminance_range, chroma_range, hue_range,
+    strength, spot_name, save_as
+    """
+    path = Path(profile_path)
+    if not path.is_file():
+        return {"error": f"Profile not found: {profile_path}"}
+
+    profile = PP3Profile()
+    try:
+        profile.load(path)
+        idx = add_masked_spot(
+            profile,
+            parameters=parameters,
+            shape=shape,
+            center_x=center_x,
+            center_y=center_y,
+            radius_x=radius_x,
+            radius_y=radius_y,
+            feather=feather,
+            transition=transition,
+            color_scope=color_scope,
+            luminance_range=luminance_range,
+            chroma_range=chroma_range,
+            hue_range=hue_range,
+            strength=strength,
+            spot_name=spot_name,
+        )
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+
+    out_path = Path(save_as) if save_as else path
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+
+    spot_info = read_spot(profile, idx)
+    return {
+        "profile_path": str(out_path),
+        "spot_index": idx,
+        "spot_name": spot_info["name"] if spot_info else spot_name,
+        "spatial_mask": spot_info.get("spatial_mask") if spot_info else None,
+        "luminance_range": spot_info.get("luminance_range") if spot_info else None,
+        "chroma_range": spot_info.get("chroma_range") if spot_info else None,
+        "hue_range": spot_info.get("hue_range") if spot_info else None,
+        "parameters_applied": parameters,
+        "total_spots": get_spot_count(profile),
+    }
+
+
+@mcp.tool()
+async def preview_spot_mask(
+    ctx: Context,
+    file_path: str,
+    profile_path: str,
+    spot_index: int = 0,
+    max_width: int = 600,
+    overlay: bool = True,
+) -> dict[str, Any] | ToolResult:
+    """Preview the combined spatial + luminance + chroma + hue mask for a Locallab spot.
+
+    When overlay=True (default), renders a translucent darkroom mask overlay on top
+    of the image (included regions bright/cyan-tinted with spatial shape outline,
+    excluded regions dimmed/crimson-tinted). When overlay=False, renders a pure
+    grayscale mask (white=included, black=excluded).
+
+    Params: file_path, profile_path, spot_index, max_width, overlay
+    """
+    config = get_config(ctx)
+    raw_path = Path(file_path)
+    if not raw_path.is_file():
+        return {"error": f"Image file not found: {file_path}"}
+
+    pp3_path = Path(profile_path)
+    if not pp3_path.is_file():
+        return {"error": f"Profile not found: {profile_path}"}
+
+    profile = PP3Profile()
+    try:
+        profile.load(pp3_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+
+    spot = read_spot(profile, spot_index)
+    if spot is None:
+        return {"error": f"Spot index {spot_index} not found (total: {get_spot_count(profile)})"}
+
+    curves = get_spot_mask_curves(profile, spot_index)
+
+    try:
+        mask_bytes = await asyncio.to_thread(
+            render_spot_mask_preview,
+            raw_path,
+            spot,
+            max_width,
+            overlay,
+            curves,
+        )
+        preview_name = f"spotmask_{spot_index}_{raw_path.stem}_{uuid4().hex[:8]}.jpg"
+        preview_path = checked_write_path(config.preview_dir / preview_name, config.preview_dir)
+        await asyncio.to_thread(preview_path.write_bytes, mask_bytes)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Spot mask preview generation failed", exc_info=True)
+        return {"error": f"Failed to generate spot mask preview: {exc}"}
+
+    metadata: dict[str, Any] = {
+        "success": True,
+        "preview_path": str(preview_path),
+        "spot_index": spot_index,
+        "spot_name": spot["name"],
+        "spatial_mask": spot.get("spatial_mask"),
+        "luminance_range": spot.get("luminance_range"),
+        "chroma_range": spot.get("chroma_range"),
+        "hue_range": spot.get("hue_range"),
+        "overlay": overlay,
+    }
+
+    try:
+        return ToolResult(
+            content=[
+                TextContent(type="text", text=json.dumps(metadata, indent=2)),
+                MCPImage(data=mask_bytes, format="jpeg").to_image_content(),
+            ],
+            structured_content=metadata,
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("ToolResult creation failed for spot mask preview", exc_info=True)
+        return metadata
 
 
 @mcp.tool()

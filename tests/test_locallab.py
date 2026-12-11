@@ -5,14 +5,21 @@ from __future__ import annotations
 import pytest
 
 from rawtherapee_mcp.locallab import (
+    add_masked_spot,
     add_spot,
     apply_preset,
+    chroma_range_to_curve,
+    evaluate_flat_curve,
     get_spot_count,
+    hsl_spec_to_curve,
+    hue_range_to_curve,
     list_presets,
     luminance_range_to_curve,
     parse_curve_to_range,
+    parse_hue_curve_to_range,
     read_spot,
     remove_spot,
+    render_spot_mask_preview,
     update_spot,
 )
 from rawtherapee_mcp.pp3_parser import PP3Profile
@@ -29,26 +36,31 @@ class TestLuminanceRangeToCurve:
         curve = luminance_range_to_curve(0, 30, 0, 20)
         assert curve.startswith("1;")
         assert curve.endswith(";")
-        # Should contain control points
+        # RT 5.13 FCT_MinMaxCPoints format: 1;x0;y0;lt0;rt0;...; (y=0 active, y=1 excluded)
         parts = curve.rstrip(";").split(";")
-        assert int(parts[1]) >= 2  # At least 2 control points
+        assert (len(parts) - 1) % 4 == 0
+        assert (len(parts) - 1) // 4 >= 2
+        assert evaluate_flat_curve(curve, 0.15) == pytest.approx(0.0)
+        assert evaluate_flat_curve(curve, 0.80) == pytest.approx(1.0)
 
     def test_highlights_curve(self):
         curve = luminance_range_to_curve(70, 100, 20, 0)
         parts = curve.rstrip(";").split(";")
-        assert int(parts[0]) == 1  # Type = 1 (custom curve)
+        assert int(parts[0]) == 1  # Type = 1 (FlatCurve)
+        assert evaluate_flat_curve(curve, 0.85) == pytest.approx(0.0)
+        assert evaluate_flat_curve(curve, 0.20) == pytest.approx(1.0)
 
     def test_full_range_curve(self):
-        """Full range (0-100) should produce active curve everywhere."""
+        """Full range (0-100) should produce active curve (y=0.0) everywhere."""
         curve = luminance_range_to_curve(0, 100, 0, 0)
-        # Should have points at 0.0 and 1.0 with y=1.0
-        assert "1.0000" in curve
+        assert "0.0000" in curve
+        assert evaluate_flat_curve(curve, 0.5) == pytest.approx(0.0)
 
     def test_narrow_range(self):
         """Narrow range with transitions."""
         curve = luminance_range_to_curve(40, 60, 10, 10)
         parts = curve.rstrip(";").split(";")
-        num_points = int(parts[1])
+        num_points = (len(parts) - 1) // 4
         assert num_points >= 4  # Start, lower, upper, end transitions
 
     def test_zero_transitions(self):
@@ -120,7 +132,7 @@ class TestAddSpot:
         idx = add_spot(profile, "midtones", {"contrast": 25})
         assert idx == 0
         assert profile.get("Locallab", "Contrast_0") == "25"
-        assert profile.get("Locallab", "Expcontrast_0") == "true"
+        assert profile.get("Locallab", "Expcolor_0") == "true"
 
     def test_add_custom_spot(self):
         profile = PP3Profile()
@@ -131,7 +143,7 @@ class TestAddSpot:
             luminance_range={"lower": 40, "upper": 80, "lower_transition": 10, "upper_transition": 10},
         )
         assert idx == 0
-        curve = profile.get("Locallab", "LLmaskexpcurve_0")
+        curve = profile.get("Locallab", "LLmaskexpCurve_0")
         assert curve  # Non-empty curve
         assert "0.4000" in curve  # Lower bound
         assert "0.8000" in curve  # Upper bound
@@ -178,19 +190,23 @@ class TestAddSpot:
     def test_luminance_mask_enabled(self):
         profile = PP3Profile()
         add_spot(profile, "shadows", {"exposure": 0.5})
-        assert profile.get("Locallab", "LLmaskexpena_0") == "true"
+        assert profile.get("Locallab", "Enabled") == "true"
+        assert profile.get("Locallab", "EnaExpMask_0") == "true"
+        assert profile.get("Locallab", "Recothrese_0") == "2"
 
     def test_full_image_shape(self):
         """Spot should cover full image."""
         profile = PP3Profile()
         add_spot(profile, "shadows", {"exposure": 0.5})
         assert profile.get("Locallab", "Shape_0") == "ELI"
+        assert profile.get("Locallab", "SpotMethod_0") == "full"
 
     def test_denoise_parameter(self):
         profile = PP3Profile()
         add_spot(profile, "shadows", {"denoise_luma": 20})
-        assert profile.get("Locallab", "Noiselumf_0") == "20"
-        assert profile.get("Locallab", "Expdenoi_0") == "true"
+        assert profile.get("Locallab", "noiselumf_0") == "20"
+        assert profile.get("Locallab", "Expblur_0") == "true"
+        assert profile.get("Locallab", "BlMethod_0") == "nois"
 
     def test_sharpening_parameter(self):
         profile = PP3Profile()
@@ -309,7 +325,7 @@ class TestUpdateSpot:
         add_spot(profile, "shadows", {"exposure": 0.5})
         new_range = {"lower": 10, "upper": 50, "lower_transition": 5, "upper_transition": 10}
         assert update_spot(profile, 0, luminance_range=new_range)
-        curve = profile.get("Locallab", "LLmaskexpcurve_0")
+        curve = profile.get("Locallab", "LLmaskexpCurve_0")
         assert "0.1000" in curve  # lower = 10%
         assert "0.5000" in curve  # upper = 50%
 
@@ -411,7 +427,7 @@ class TestPresets:
         apply_preset(profile, "hdr_natural", intensity=50)  # scale=1.0
 
         # These keys must be integer strings, not "5.0", "15.0", "30.0"
-        assert profile.get("Locallab", "Noiselumf_0") == "5"
+        assert profile.get("Locallab", "noiselumf_0") == "5"
         assert profile.get("Locallab", "Contrast_1") == "15"
         assert profile.get("Locallab", "Saturated_1") == "5"
         assert profile.get("Locallab", "Hlcompr_2") == "30"
@@ -511,7 +527,7 @@ class TestLocallabRoundtrip:
         profile = PP3Profile()
         add_spot(profile, "shadows", {"exposure": 0.5})
 
-        curve = profile.get("Locallab", "LLmaskexpcurve_0")
+        curve = profile.get("Locallab", "LLmaskexpCurve_0")
         assert ";" in curve  # Must have semicolon-separated values
 
         path = tmp_path / "curves.pp3"
@@ -520,24 +536,23 @@ class TestLocallabRoundtrip:
         loaded = PP3Profile()
         loaded.load(path)
 
-        assert loaded.get("Locallab", "LLmaskexpcurve_0") == curve
+        assert loaded.get("Locallab", "LLmaskexpCurve_0") == curve
 
     def test_locallab_empty_curve_values_preserved(self, tmp_path):
-        """Empty curve values like '0;' must survive save/load."""
+        """Empty curve values like '0;' and '3;0;0;1;1;' must survive save/load."""
         profile = PP3Profile()
         add_spot(profile, "shadows", {"exposure": 0.5})
 
-        # These are the "0;" values from _spot_defaults
-        assert profile.get("Locallab", "Lcurve_0") == "0;"
-        assert profile.get("Locallab", "Lmaskexpcurve_0") == "0;"
+        assert profile.get("Locallab", "SkinTonesCurve_0") == "0;"
+        assert profile.get("Locallab", "LmaskexpCurve_0") == "3;0;0;1;1;"
 
         path = tmp_path / "empty_curves.pp3"
         profile.save(path)
 
         loaded = PP3Profile()
         loaded.load(path)
-        assert loaded.get("Locallab", "Lcurve_0") == "0;"
-        assert loaded.get("Locallab", "Lmaskexpcurve_0") == "0;"
+        assert loaded.get("Locallab", "SkinTonesCurve_0") == "0;"
+        assert loaded.get("Locallab", "LmaskexpCurve_0") == "3;0;0;1;1;"
 
     def test_read_spot_after_roundtrip(self, tmp_path):
         """read_spot must work after save/load with Locallab profiles."""
@@ -585,3 +600,187 @@ class TestSpotCount:
         profile = PP3Profile()
         profile.set("Locallab", "Spots", "abc")
         assert get_spot_count(profile) == 0
+
+
+class TestChromaAndHueCurves:
+    """Tests for RT 5.13 chroma/hue mask curves and HSL curve generation."""
+
+    def test_chroma_range_curve(self):
+        curve = chroma_range_to_curve(30, 80, 10, 10)
+        assert evaluate_flat_curve(curve, 0.50) == pytest.approx(0.0)
+        assert evaluate_flat_curve(curve, 0.05) == pytest.approx(1.0)
+        assert evaluate_flat_curve(curve, 0.98) == pytest.approx(1.0)
+
+    def test_hue_range_blue_sky(self):
+        curve = hue_range_to_curve(195, 235, 10, 10)
+        parsed = parse_hue_curve_to_range(curve)
+        assert parsed is not None
+        assert 175 <= parsed["lower"] <= 215
+        assert 215 <= parsed["upper"] <= 255
+
+    def test_hue_range_wrap_around_reds(self):
+        curve = hue_range_to_curve(340, 20, 10, 10)
+        assert curve.startswith("1;")
+        # Red-orange (~10 deg) should be active (y near 0.0)
+        # Green (~120 deg) should be excluded (y == 1.0)
+        assert evaluate_flat_curve(curve, 0.50) == pytest.approx(1.0)
+
+    def test_hsl_spec_uniform_float(self):
+        curve = hsl_spec_to_curve(0.4)
+        # +0.4 -> 0.5 + 0.2 = 0.7
+        assert evaluate_flat_curve(curve, 0.5) == pytest.approx(0.7)
+
+    def test_hsl_spec_hue_band_dict(self):
+        curve = hsl_spec_to_curve({"blue": -0.4, "orange": 0.3})
+        assert curve.startswith("1;")
+        # Anchors far from blue/orange remain neutral (0.5)
+        assert evaluate_flat_curve(curve, 0.50) == pytest.approx(0.5, abs=0.05)
+
+    def test_hsl_spec_strength_scaling(self):
+        curve = hsl_spec_to_curve(0.8, strength=50)
+        # +0.8 * 0.5 * 0.5 = +0.2 -> 0.7
+        assert evaluate_flat_curve(curve, 0.5) == pytest.approx(0.7)
+
+
+class TestAddMaskedSpot:
+    """Tests for spatially and tonally/color-masked spots."""
+
+    def test_spatial_offcenter_ellipse(self):
+        profile = PP3Profile()
+        idx = add_masked_spot(
+            profile,
+            parameters={"exposure": -0.4, "highlights": 35, "highlight_compression": 25},
+            shape="ellipse",
+            center_x=0.75,
+            center_y=0.25,
+            radius_x=0.20,
+            radius_y=0.15,
+            feather=30,
+            transition=40,
+            color_scope=25,
+            spot_name="Sky highlight spot",
+        )
+        assert idx == 0
+        assert profile.get("Locallab", "Enabled") == "true"
+        assert profile.get("Locallab", "SpotMethod_0") == "norm"
+        assert profile.get("Locallab", "Shape_0") == "ELI"
+        assert profile.get("Locallab", "CenterX_0") == "500"
+        assert profile.get("Locallab", "CenterY_0") == "-500"
+        assert profile.get("Locallab", "Loc_0") == "400;400;300;300;"
+        assert profile.get("Locallab", "Feather_0") == "30"
+        assert profile.get("Locallab", "Transit_0") == "40"
+        assert profile.get("Locallab", "Colorscope_0") == "25"
+        assert profile.get("Locallab", "Deltae_0") == "true"
+        assert profile.get("Locallab", "Expshadhigh_0") == "true"
+        assert profile.get("Locallab", "ShMethod_0") == "sh"
+        assert profile.get("Locallab", "highlights_0") == "35"
+
+        spot = read_spot(profile, 0)
+        assert spot is not None
+        assert spot["spatial_mask"] == {
+            "shape": "ellipse",
+            "center_x": 0.75,
+            "center_y": 0.25,
+            "radius_x": 0.2,
+            "radius_y": 0.15,
+            "feather": 30,
+            "transition": 40,
+            "color_scope": 25,
+            "delta_e": True,
+        }
+
+    def test_spatial_rectangle_and_combined_masks(self):
+        profile = PP3Profile()
+        idx = add_masked_spot(
+            profile,
+            parameters={"hsl_lightness": {"blue": -0.2}, "hsl_chroma": 0.15, "hue_shift": {"blue": 0.05}},
+            shape="rectangle",
+            center_x=0.5,
+            center_y=0.3,
+            radius_x=0.4,
+            radius_y=0.25,
+            luminance_range={"lower": 50, "upper": 95, "lower_transition": 10, "upper_transition": 5},
+            chroma_range={"lower": 20, "upper": 90, "lower_transition": 10, "upper_transition": 10},
+            hue_range={"lower": 190, "upper": 240, "lower_transition": 15, "upper_transition": 15},
+        )
+        assert idx == 0
+        assert profile.get("Locallab", "Shape_0") == "RECT"
+        assert profile.get("Locallab", "Expcolor_0") == "true"
+        assert profile.get("Locallab", "Curvactiv_0") == "true"
+        assert profile.get("Locallab", "QualityCurveMethod_0") == "norm"
+        assert profile.get("Locallab", "EnaColorMask_0") == "true"
+        assert profile.get("Locallab", "Blendmaskcol_0") == "100"
+        assert profile.get("Locallab", "Recothresc_0") == "2"
+        assert profile.get("Locallab", "Lowthresc_0") == "85"
+
+        spot = read_spot(profile, 0)
+        assert spot is not None
+        assert spot["luminance_range"] is not None
+        assert spot["chroma_range"] is not None
+        assert spot["hue_range"] is not None
+
+    def test_full_frame_when_spatial_omitted(self):
+        profile = PP3Profile()
+        add_masked_spot(profile, parameters={"warmth": 120, "pastels": 20})
+        assert profile.get("Locallab", "SpotMethod_0") == "full"
+        assert profile.get("Locallab", "Deltae_0") == "false"
+        assert profile.get("Locallab", "Expvibrance_0") == "true"
+        assert profile.get("Locallab", "Warm_0") == "120"
+        assert profile.get("Locallab", "Pastels_0") == "20"
+
+    def test_validation_errors(self):
+        profile = PP3Profile()
+        with pytest.raises(ValueError, match="Invalid shape"):
+            add_masked_spot(profile, {"exposure": 0.2}, shape="triangle")
+        with pytest.raises(ValueError, match="center_x and center_y"):
+            add_masked_spot(profile, {"exposure": 0.2}, center_x=1.5, center_y=0.5)
+        with pytest.raises(ValueError, match="radius_x and radius_y"):
+            add_masked_spot(profile, {"exposure": 0.2}, center_x=0.5, center_y=0.5, radius_x=0.0)
+        with pytest.raises(ValueError, match="color_scope"):
+            add_masked_spot(profile, {"exposure": 0.2}, color_scope=150)
+
+    def test_remove_spot_deletes_keys_cleanly(self):
+        profile = PP3Profile()
+        add_masked_spot(profile, {"exposure": 0.3}, spot_name="First")
+        add_masked_spot(profile, {"highlights": 40}, spot_name="Second")
+        assert remove_spot(profile, 0) is True
+        assert get_spot_count(profile) == 1
+        # No leftover _1 keys and no empty "" values
+        keys = profile.keys("Locallab")
+        assert not any(k.endswith("_1") for k in keys)
+        assert all(profile.get("Locallab", k) != "" for k in keys)
+        spot = read_spot(profile, 0)
+        assert spot is not None
+        assert spot["name"] == "Second"
+
+        assert remove_spot(profile, 0) is True
+        assert get_spot_count(profile) == 0
+        assert profile.get("Locallab", "Enabled") == "false"
+        assert not any(k.endswith("_0") for k in profile.keys("Locallab"))
+
+    def test_render_spot_mask_preview(self, tmp_path):
+        from PIL import Image
+
+        img_path = tmp_path / "sample.jpg"
+        img = Image.new("RGB", (120, 80), (40, 120, 220))
+        img.save(img_path)
+
+        profile = PP3Profile()
+        add_masked_spot(
+            profile,
+            parameters={"exposure": -0.3},
+            center_x=0.5,
+            center_y=0.5,
+            radius_x=0.3,
+            radius_y=0.3,
+            color_scope=100,
+            luminance_range={"lower": 20, "upper": 90},
+        )
+        spot = read_spot(profile, 0)
+        assert spot is not None
+
+        overlay_bytes = render_spot_mask_preview(img_path, spot, max_width=120, overlay=True)
+        gray_bytes = render_spot_mask_preview(img_path, spot, max_width=120, overlay=False)
+        assert len(overlay_bytes) > 100
+        assert len(gray_bytes) > 100
+        assert overlay_bytes != gray_bytes

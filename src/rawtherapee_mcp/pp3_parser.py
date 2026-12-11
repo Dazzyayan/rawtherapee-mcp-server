@@ -162,6 +162,36 @@ class PP3Profile:
         """
         return key in self._sections.get(section, {})
 
+    def remove_key(self, section: str, key: str) -> bool:
+        """Remove a key from a section if present.
+
+        Args:
+            section: Section name.
+            key: Key name.
+
+        Returns:
+            True if the key existed and was removed, False otherwise.
+        """
+        sec = self._sections.get(section)
+        if sec is None or key not in sec:
+            return False
+        del sec[key]
+        return True
+
+    def remove_section(self, section: str) -> bool:
+        """Remove an entire section if present.
+
+        Args:
+            section: Section name.
+
+        Returns:
+            True if the section existed and was removed, False otherwise.
+        """
+        if section not in self._sections:
+            return False
+        del self._sections[section]
+        return True
+
     def sections(self) -> list[str]:
         """Get all section names.
 
