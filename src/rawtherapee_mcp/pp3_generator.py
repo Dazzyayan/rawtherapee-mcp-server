@@ -10,7 +10,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from rawtherapee_mcp.pp3_parser import PP3Profile
+from rawtherapee_mcp.pp3_parser import PP3Profile, named_pp3_path
 
 logger = logging.getLogger("rawtherapee_mcp")
 
@@ -379,7 +379,7 @@ def generate_profile(
         apply_device_preset(profile, device_preset)
 
     # Save to custom templates directory
-    output_path = custom_templates_dir / f"{name}.pp3"
+    output_path = named_pp3_path(custom_templates_dir, name)
     profile.save(output_path)
 
     return profile, output_path
@@ -404,14 +404,14 @@ def _load_template(
         FileNotFoundError: If template not found in either location.
     """
     # Check custom templates first
-    custom_path = custom_templates_dir / f"{template_name}.pp3"
+    custom_path = named_pp3_path(custom_templates_dir, template_name)
     if custom_path.is_file():
         profile = PP3Profile()
         profile.load(custom_path)
         return profile
 
     # Check built-in templates
-    builtin_path = templates_dir / f"{template_name}.pp3"
+    builtin_path = named_pp3_path(templates_dir, template_name)
     if builtin_path.is_file():
         profile = PP3Profile()
         profile.load(builtin_path)

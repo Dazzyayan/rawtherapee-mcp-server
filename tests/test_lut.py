@@ -25,11 +25,11 @@ def lut_dir(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def neutral_pp3(tmp_path: Path) -> Path:
+def neutral_pp3(tmp_dirs: dict[str, Path]) -> Path:
     profile = PP3Profile()
     profile.set("Version", "AppVersion", "5.11")
     profile.set("Version", "Version", "351")
-    out = tmp_path / "neutral.pp3"
+    out = tmp_dirs["output"] / "neutral.pp3"
     profile.save(out)
     return out
 

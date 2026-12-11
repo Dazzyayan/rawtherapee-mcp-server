@@ -19,6 +19,7 @@ from rawtherapee_mcp.server import (
     batch_preview,
     check_rt_status,
     compare_profiles,
+    delete_template,
     export_multi_device,
     get_config,
     get_histogram,
@@ -32,6 +33,8 @@ from rawtherapee_mcp.server import (
     process_raw,
     read_exif,
     remove_local_adjustment,
+    set_metadata,
+    strip_metadata,
 )
 
 
@@ -235,21 +238,32 @@ class TestPreviewRaw:
             profiles = call_args.kwargs.get("profiles", call_args[1].get("profiles", []))
             assert len(profiles) == 1
 
-    async def test_preview_error_includes_pp3_content(self, mock_ctx, tmp_path):
-        """Failed preview should include PP3 content for debugging."""
+    async def test_preview_error_omits_profile_contents(self, mock_ctx, tmp_path):
         raw_file = tmp_path / "photo.cr2"
         raw_file.write_bytes(b"raw")
+        profile = tmp_path / "test.pp3"
+        profile.write_text("[Version]\nMarker=private test value", encoding="utf-8")
+        cli_error = {"error": "failed", "stderr": "private test value"}
 
-        mock_result = {
-            "error": "rawtherapee-cli failed (exit code -1)",
-            "stdout": "",
-            "stderr": "",
-        }
+        with patch("rawtherapee_mcp.server.run_rt_cli", return_value=cli_error):
+            result = await preview_raw(mock_ctx, str(raw_file), profile_path=str(profile))
+        assert set(result) == {"error"}
+        assert "private test value" not in result["error"]
 
-        with patch("rawtherapee_mcp.server.run_rt_cli", return_value=mock_result):
-            result = await preview_raw(mock_ctx, str(raw_file))
-            assert "error" in result
-            assert "preview_pp3_content" in result
+    async def test_preview_rejects_non_profile_and_out_of_scope_symlink(self, mock_ctx, tmp_dirs, tmp_path):
+        raw_file = tmp_dirs["output"] / "photo.cr2"
+        raw_file.write_bytes(b"raw")
+        other_file = tmp_path / "private.txt"
+        other_file.write_text("test data", encoding="utf-8")
+        external_profile = tmp_path / "outside.pp3"
+        external_profile.write_text("[Version]\nVersion=351", encoding="utf-8")
+        link = raw_file.parent / "linked.pp3"
+        link.symlink_to(external_profile)
+
+        with patch("rawtherapee_mcp.server.run_rt_cli") as cli:
+            for path in (other_file, external_profile, link):
+                assert "error" in await preview_raw(mock_ctx, str(raw_file), profile_path=str(path))
+        cli.assert_not_called()
 
     async def test_preview_skips_resize_when_crop_enabled(self, mock_ctx, tmp_path):
         """Preview should not add Resize when profile has Crop (RT 5.12 bug)."""
@@ -300,9 +314,9 @@ class TestPreviewRaw:
 class TestAdjustProfile:
     """Tests for adjust_profile tool."""
 
-    async def test_adjust_with_friendly_names(self, mock_ctx, tmp_path):
+    async def test_adjust_with_friendly_names(self, mock_ctx, tmp_dirs):
         """Test adjust_profile with friendly parameter names."""
-        pp3_file = tmp_path / "profile.pp3"
+        pp3_file = tmp_dirs["output"] / "profile.pp3"
         pp3_file.write_text("[Version]\nAppVersion=5.11\nVersion=351\n[Exposure]\nCompensation=0\n")
 
         result = await adjust_profile(
@@ -320,9 +334,9 @@ class TestAdjustProfile:
         profile.load(pp3_file)
         assert profile.get("Exposure", "Compensation") == "1.5"
 
-    async def test_adjust_with_raw_pp3_keys(self, mock_ctx, tmp_path):
+    async def test_adjust_with_raw_pp3_keys(self, mock_ctx, tmp_dirs):
         """Test adjust_profile with raw PP3 section/key pairs."""
-        pp3_file = tmp_path / "profile.pp3"
+        pp3_file = tmp_dirs["output"] / "profile.pp3"
         pp3_file.write_text("[Version]\nAppVersion=5.11\nVersion=351\n[Crop]\nEnabled=true\nX=0\nY=0\n")
 
         result = await adjust_profile(
@@ -349,6 +363,48 @@ class TestAdjustProfile:
             {"exposure": {"compensation": 1.0}},
         )
         assert "error" in result
+
+    async def test_adjust_rejects_paths_outside_profile_folders(self, mock_ctx, tmp_dirs, tmp_path):
+        original = "[Version]\nVersion=351"
+        allowed = tmp_dirs["output"] / "allowed.pp3"
+        external = tmp_path / "outside.pp3"
+        for path in (allowed, external):
+            path.write_text(original, encoding="utf-8")
+        link = allowed.parent / "link.pp3"
+        link.symlink_to(external)
+
+        for profile_path, save_as in (
+            (external, None),
+            (link, None),
+            (allowed, str(external)),
+            (allowed, "../outside.pp3"),
+            (allowed, "link.pp3"),
+            (allowed, "outside.txt"),
+        ):
+            result = await adjust_profile(mock_ctx, str(profile_path), {}, save_as=save_as)
+            assert "error" in result
+        assert external.read_text(encoding="utf-8") == original
+        assert allowed.read_text(encoding="utf-8") == original
+
+        result = await adjust_profile(mock_ctx, str(allowed), {}, save_as="copy.pp3")
+        assert result["profile_path"] == str(allowed.resolve().with_name("copy.pp3"))
+
+
+class TestDeleteTemplate:
+    async def test_only_deletes_named_custom_templates(self, mock_ctx, tmp_dirs, tmp_path):
+        outside = tmp_path / "sidecar.pp3"
+        outside.touch()
+        templates = tmp_dirs["custom_templates"]
+        link = templates / "link.pp3"
+        link.symlink_to(outside)
+        local = templates / "local.pp3"
+        local.touch()
+
+        for name in ("../sidecar", str(outside.with_suffix("")), "link"):
+            assert "error" in await delete_template(mock_ctx, name)
+        assert outside.is_file()
+        assert "deleted" in await delete_template(mock_ctx, "local")
+        assert not local.exists()
 
 
 class TestReadExifRecommendations:
@@ -588,20 +644,20 @@ class TestAdjustCropPosition:
         result = await adjust_crop_position(mock_ctx, "/nonexistent.pp3", str(raw_file), include_preview=False)
         assert "error" in result
 
-    async def test_no_crop_enabled(self, mock_ctx, tmp_path):
+    async def test_no_crop_enabled(self, mock_ctx, tmp_dirs, tmp_path):
         raw_file = tmp_path / "photo.cr2"
         raw_file.write_bytes(b"raw")
-        pp3_file = tmp_path / "nocrop.pp3"
+        pp3_file = tmp_dirs["output"] / "nocrop.pp3"
         pp3_file.write_text("[Version]\nAppVersion=5.11\n[Exposure]\nCompensation=0\n")
 
         result = await adjust_crop_position(mock_ctx, str(pp3_file), str(raw_file), include_preview=False)
         assert "error" in result
         assert "crop" in result["error"].lower()
 
-    async def test_moves_crop_center(self, mock_ctx, tmp_path):
+    async def test_moves_crop_center(self, mock_ctx, tmp_dirs, tmp_path):
         raw_file = tmp_path / "photo.cr2"
         raw_file.write_bytes(b"raw")
-        pp3_file = tmp_path / "cropped.pp3"
+        pp3_file = tmp_dirs["output"] / "cropped.pp3"
         pp3_file.write_text("[Version]\nAppVersion=5.11\n[Crop]\nEnabled=true\nX=0\nY=0\nW=1000\nH=500\n")
 
         with patch("rawtherapee_mcp.server.get_effective_dimensions", return_value=(4000, 3000)):
@@ -617,10 +673,10 @@ class TestAdjustCropPosition:
             assert result["crop_x"] == 1500  # (4000 - 1000) // 2
             assert result["crop_y"] == 1250  # (3000 - 500) // 2
 
-    async def test_moves_crop_bottom_right(self, mock_ctx, tmp_path):
+    async def test_moves_crop_bottom_right(self, mock_ctx, tmp_dirs, tmp_path):
         raw_file = tmp_path / "photo.cr2"
         raw_file.write_bytes(b"raw")
-        pp3_file = tmp_path / "cropped.pp3"
+        pp3_file = tmp_dirs["output"] / "cropped.pp3"
         pp3_file.write_text("[Version]\nAppVersion=5.11\n[Crop]\nEnabled=true\nX=0\nY=0\nW=1000\nH=500\n")
 
         with patch("rawtherapee_mcp.server.get_effective_dimensions", return_value=(4000, 3000)):
@@ -635,10 +691,10 @@ class TestAdjustCropPosition:
             assert result["crop_x"] == 3000  # 4000 - 1000
             assert result["crop_y"] == 2500  # 3000 - 500
 
-    async def test_pixel_offset(self, mock_ctx, tmp_path):
+    async def test_pixel_offset(self, mock_ctx, tmp_dirs, tmp_path):
         raw_file = tmp_path / "photo.cr2"
         raw_file.write_bytes(b"raw")
-        pp3_file = tmp_path / "cropped.pp3"
+        pp3_file = tmp_dirs["output"] / "cropped.pp3"
         pp3_file.write_text("[Version]\nAppVersion=5.11\n[Crop]\nEnabled=true\nX=0\nY=0\nW=1000\nH=500\n")
 
         with patch("rawtherapee_mcp.server.get_effective_dimensions", return_value=(4000, 3000)):
@@ -1233,8 +1289,8 @@ class TestInterpolateProfiles:
 class TestAddLuminanceAdjustment:
     """Tests for add_luminance_adjustment tool."""
 
-    async def test_add_shadow_adjustment(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_add_shadow_adjustment(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5})
@@ -1243,16 +1299,16 @@ class TestAddLuminanceAdjustment:
         assert result["adjustment_type"] == "shadows"
         assert result["total_spots"] == 1
 
-    async def test_add_highlight_adjustment(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_add_highlight_adjustment(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await add_luminance_adjustment(mock_ctx, str(pp3), "highlights", {"exposure": -0.3, "saturation": -10})
         assert "error" not in result
         assert result["parameters_applied"]["exposure"] == -0.3
 
-    async def test_add_custom_range(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_add_custom_range(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await add_luminance_adjustment(
@@ -1265,8 +1321,8 @@ class TestAddLuminanceAdjustment:
         assert "error" not in result
         assert result["adjustment_type"] == "custom"
 
-    async def test_add_multiple(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_add_multiple(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5})
@@ -1274,21 +1330,23 @@ class TestAddLuminanceAdjustment:
         assert result["spot_index"] == 1
         assert result["total_spots"] == 2
 
-    async def test_profile_not_found(self, mock_ctx, tmp_path):
-        result = await add_luminance_adjustment(mock_ctx, str(tmp_path / "nope.pp3"), "shadows", {"exposure": 0.5})
+    async def test_profile_not_found(self, mock_ctx, tmp_dirs):
+        result = await add_luminance_adjustment(
+            mock_ctx, str(tmp_dirs["output"] / "nope.pp3"), "shadows", {"exposure": 0.5}
+        )
         assert "error" in result
 
-    async def test_invalid_type(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_invalid_type(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await add_luminance_adjustment(mock_ctx, str(pp3), "invalid", {"exposure": 0.5})
         assert "error" in result
 
-    async def test_save_as(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_save_as(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
-        out = tmp_path / "out.pp3"
+        out = tmp_dirs["output"] / "out.pp3"
 
         result = await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5}, save_as=str(out))
         assert result["profile_path"] == str(out)
@@ -1298,16 +1356,16 @@ class TestAddLuminanceAdjustment:
 class TestListLocalAdjustments:
     """Tests for list_local_adjustments tool."""
 
-    async def test_empty_profile(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_empty_profile(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await list_local_adjustments(mock_ctx, str(pp3))
         assert result["total_spots"] == 0
         assert result["spots"] == []
 
-    async def test_with_spots(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_with_spots(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5})
@@ -1319,16 +1377,16 @@ class TestListLocalAdjustments:
         assert result["spots"][0]["type"] == "shadows"
         assert result["spots"][1]["type"] == "highlights"
 
-    async def test_profile_not_found(self, mock_ctx, tmp_path):
-        result = await list_local_adjustments(mock_ctx, str(tmp_path / "nope.pp3"))
+    async def test_profile_not_found(self, mock_ctx, tmp_dirs):
+        result = await list_local_adjustments(mock_ctx, str(tmp_dirs["output"] / "nope.pp3"))
         assert "error" in result
 
 
 class TestAdjustLocalSpot:
     """Tests for adjust_local_spot tool."""
 
-    async def test_update_parameters(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_update_parameters(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5})
@@ -1337,8 +1395,8 @@ class TestAdjustLocalSpot:
         assert "error" not in result
         assert result["spot_index"] == 0
 
-    async def test_disable_spot(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_disable_spot(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5})
@@ -1347,23 +1405,25 @@ class TestAdjustLocalSpot:
         assert "error" not in result
         assert result["updated"]["enabled"] is False
 
-    async def test_invalid_index(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_invalid_index(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await adjust_local_spot(mock_ctx, str(pp3), 0, parameters={"exposure": 0.5})
         assert "error" in result
 
-    async def test_profile_not_found(self, mock_ctx, tmp_path):
-        result = await adjust_local_spot(mock_ctx, str(tmp_path / "nope.pp3"), 0, parameters={"exposure": 0.5})
+    async def test_profile_not_found(self, mock_ctx, tmp_dirs):
+        result = await adjust_local_spot(
+            mock_ctx, str(tmp_dirs["output"] / "nope.pp3"), 0, parameters={"exposure": 0.5}
+        )
         assert "error" in result
 
 
 class TestRemoveLocalAdjustment:
     """Tests for remove_local_adjustment tool."""
 
-    async def test_remove_spot(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_remove_spot(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5})
@@ -1373,15 +1433,15 @@ class TestRemoveLocalAdjustment:
         assert result["removed_index"] == 0
         assert result["total_spots"] == 0
 
-    async def test_remove_invalid_index(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_remove_invalid_index(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await remove_local_adjustment(mock_ctx, str(pp3), 0)
         assert "error" in result
 
-    async def test_remove_preserves_others(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_remove_preserves_others(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         await add_luminance_adjustment(mock_ctx, str(pp3), "shadows", {"exposure": 0.5}, spot_name="Shadow")
@@ -1394,16 +1454,16 @@ class TestRemoveLocalAdjustment:
         listing = await list_local_adjustments(mock_ctx, str(pp3))
         assert listing["spots"][0]["name"] == "Highlight"
 
-    async def test_profile_not_found(self, mock_ctx, tmp_path):
-        result = await remove_local_adjustment(mock_ctx, str(tmp_path / "nope.pp3"), 0)
+    async def test_profile_not_found(self, mock_ctx, tmp_dirs):
+        result = await remove_local_adjustment(mock_ctx, str(tmp_dirs["output"] / "nope.pp3"), 0)
         assert "error" in result
 
 
 class TestApplyLocalPreset:
     """Tests for apply_local_preset tool."""
 
-    async def test_apply_shadow_recovery(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_apply_shadow_recovery(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await apply_local_preset(mock_ctx, str(pp3), "shadow_recovery")
@@ -1412,8 +1472,8 @@ class TestApplyLocalPreset:
         assert len(result["spots_added"]) == 1
         assert result["total_spots"] == 1
 
-    async def test_apply_hdr_natural(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_apply_hdr_natural(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await apply_local_preset(mock_ctx, str(pp3), "hdr_natural")
@@ -1421,39 +1481,73 @@ class TestApplyLocalPreset:
         assert len(result["spots_added"]) == 3
         assert result["total_spots"] == 3
 
-    async def test_apply_split_tone(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_apply_split_tone(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await apply_local_preset(mock_ctx, str(pp3), "split_tone_warm_cool")
         assert "error" not in result
         assert len(result["spots_added"]) == 2
 
-    async def test_unknown_preset(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_unknown_preset(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await apply_local_preset(mock_ctx, str(pp3), "nonexistent")
         assert "error" in result
         assert "available_presets" in result
 
-    async def test_intensity_parameter(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_intensity_parameter(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
 
         result = await apply_local_preset(mock_ctx, str(pp3), "shadow_recovery", intensity=100)
         assert "error" not in result
         assert result["intensity"] == 100
 
-    async def test_save_as(self, mock_ctx, tmp_path):
-        pp3 = tmp_path / "test.pp3"
+    async def test_save_as(self, mock_ctx, tmp_dirs):
+        pp3 = tmp_dirs["output"] / "test.pp3"
         pp3.write_text("[Version]\nAppVersion=5.11\n")
-        out = tmp_path / "preset_out.pp3"
+        out = tmp_dirs["output"] / "preset_out.pp3"
 
         result = await apply_local_preset(mock_ctx, str(pp3), "shadow_recovery", save_as=str(out))
         assert result["profile_path"] == str(out)
         assert out.is_file()
 
-    async def test_profile_not_found(self, mock_ctx, tmp_path):
-        result = await apply_local_preset(mock_ctx, str(tmp_path / "nope.pp3"), "shadow_recovery")
+    async def test_profile_not_found(self, mock_ctx, tmp_dirs):
+        result = await apply_local_preset(mock_ctx, str(tmp_dirs["output"] / "nope.pp3"), "shadow_recovery")
         assert "error" in result
+
+
+class TestWriteScope:
+    async def test_local_edit_cannot_write_outside(self, mock_ctx, tmp_dirs, tmp_path):
+        profile = tmp_dirs["output"] / "profile.pp3"
+        profile.write_text("[Version]\nVersion=351", encoding="utf-8")
+        outside = tmp_path / "outside.pp3"
+        result = await add_luminance_adjustment(
+            mock_ctx, str(profile), "shadows", {"exposure": 0.5}, save_as=str(outside)
+        )
+        assert "error" in result
+        assert not outside.exists()
+
+    async def test_metadata_cannot_replace_external_or_non_image_files(self, mock_ctx, tmp_dirs, tmp_path):
+        src = tmp_dirs["output"] / "photo.jpg"
+        src.touch()
+        destinations = (tmp_path / "outside.jpg", tmp_dirs["output"] / "notes.txt")
+        for destination in destinations:
+            destination.write_text("before", encoding="utf-8")
+            assert "error" in await set_metadata(mock_ctx, str(src), artist="Artist", output_path=str(destination))
+            assert "error" in await strip_metadata(mock_ctx, str(src), output_path=str(destination))
+            assert destination.read_text(encoding="utf-8") == "before"
+
+    async def test_export_cannot_write_outside(self, mock_ctx, tmp_dirs, tmp_path):
+        src = tmp_path / "image.cr2"
+        src.touch()
+        profile = tmp_dirs["output"] / "profile.pp3"
+        profile.write_text("[Version]\nVersion=351", encoding="utf-8")
+        outside = tmp_path / "export.jpg"
+        with patch("rawtherapee_mcp.server.run_rt_cli") as cli:
+            result = await process_raw(mock_ctx, str(src), str(profile), output_path=str(outside))
+        cli.assert_not_called()
+        assert "error" in result
+        assert not outside.exists()

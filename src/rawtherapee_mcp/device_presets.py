@@ -11,6 +11,8 @@ import logging
 from pathlib import Path
 from typing import Any
 
+from rawtherapee_mcp.pp3_parser import checked_write_path
+
 logger = logging.getLogger("rawtherapee_mcp")
 
 BUILT_IN_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
@@ -81,7 +83,7 @@ def save_custom_presets(presets: dict[str, dict[str, Any]], custom_templates_dir
         presets: Dict of preset_id -> preset data.
         custom_templates_dir: Directory to write the file to.
     """
-    path = _custom_presets_path(custom_templates_dir)
+    path = checked_write_path(_custom_presets_path(custom_templates_dir), custom_templates_dir)
     path.write_text(json.dumps(presets, indent=2), encoding="utf-8")
 
 

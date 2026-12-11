@@ -605,14 +605,19 @@ Presets accept an `intensity` parameter (50 = default, 25 = half, 100 = double).
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RT_CLI_PATH` | Auto-detect | Path to `rawtherapee-cli` binary |
-| `RT_OUTPUT_DIR` | `~/Pictures/rawtherapee-mcp-output` | Default output directory |
+| `RT_OUTPUT_DIR` | `~/Pictures/rawtherapee-mcp-output` | Directory for image exports and metadata writes |
 | `RT_PREVIEW_DIR` | OS temp dir | Preview image directory |
-| `RT_CUSTOM_TEMPLATES_DIR` | `./custom_templates` | Custom PP3 templates directory |
+| `RT_CUSTOM_TEMPLATES_DIR` | `~/.rawtherapee-mcp/custom_templates` | Custom PP3 templates directory |
 | `RT_PREVIEW_MAX_WIDTH` | `1200` | Max preview width in pixels |
 | `RT_JPEG_QUALITY` | `95` | Default JPEG quality (1-100) |
 | `RT_LOG_LEVEL` | `WARNING` | Logging level (DEBUG, INFO, WARNING, ERROR) |
 
 See [.env.example](.env.example) for a documented configuration template.
+
+Image exports and metadata edits are limited to `RT_OUTPUT_DIR`. Profile edits
+can write to that directory or `RT_CUSTOM_TEMPLATES_DIR`. Copy photo sidecars
+into one of these folders before editing them through MCP. For previews, select
+a `.pp3` profile alongside the source photo or in a configured profile folder.
 
 ## Known Limitations
 

@@ -9,11 +9,11 @@ import asyncio
 import json
 import logging
 import platform
-import time
 from collections.abc import AsyncIterator
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, cast
+from uuid import uuid4
 
 from fastmcp import Context, FastMCP
 from fastmcp.server.lifespan import lifespan
@@ -58,7 +58,7 @@ from rawtherapee_mcp.metadata import set_metadata as _set_metadata
 from rawtherapee_mcp.metadata import strip_metadata as _strip_metadata
 from rawtherapee_mcp.pp3_generator import _load_template, apply_device_crop, apply_parameters
 from rawtherapee_mcp.pp3_generator import generate_profile as _generate_profile
-from rawtherapee_mcp.pp3_parser import PP3Profile
+from rawtherapee_mcp.pp3_parser import PP3Profile, checked_pp3_path, checked_write_path, named_pp3_path
 from rawtherapee_mcp.profile_hierarchy import create_variant as _create_variant
 from rawtherapee_mcp.profile_hierarchy import list_variants as _list_variants
 from rawtherapee_mcp.profile_hierarchy import propagate_to_variants as _propagate_to_variants
@@ -148,6 +148,21 @@ def _require_rt(config: RTConfig) -> dict[str, Any] | Path:
             "suggestion": "Install RawTherapee and set RT_CLI_PATH, or run check_rt_status for details",
         }
     return config.rt_cli_path
+
+
+def _save_profile_edit(config: RTConfig, profile: PP3Profile, path: Path) -> None:
+    """Limit profile changes to the configured output and template folders."""
+    checked_pp3_path(path)
+    profile.save(checked_write_path(path, config.output_dir, config.custom_templates_dir))
+
+
+def _checked_image_output(config: RTConfig, path: Path, *, jpeg_only: bool = False) -> Path:
+    """Check that the destination is an image within the configured output folder."""
+    resolved = checked_write_path(path, config.output_dir)
+    extensions = {".jpg", ".jpeg"} if jpeg_only else {".jpg", ".jpeg", ".tif", ".tiff", ".png"}
+    if resolved.suffix.lower() not in extensions or (resolved.exists() and not resolved.is_file()):
+        raise ValueError("Choose a supported image file for the output.")
+    return resolved
 
 
 async def _preview_to_image_content(
@@ -317,12 +332,18 @@ async def _render_preview(
     if config.rt_cli_path is None:
         return {"error": "RawTherapee CLI not found"}
 
-    timestamp = int(time.time() * 1000)
+    timestamp = uuid4().hex
     combined_pp3_path = config.preview_dir / f"_{label}_{timestamp}.pp3"
 
     if isinstance(profile, Path):
         # --- Raw-text path: bypass PP3Profile parser entirely ---
-        pp3_text = profile.read_text(encoding="utf-8")
+        try:
+            profile = checked_pp3_path(
+                profile, raw_path.resolve().parent, config.output_dir, config.custom_templates_dir, _get_templates_dir()
+            )
+            pp3_text = profile.read_text(encoding="utf-8")
+        except (ValueError, OSError, RuntimeError):
+            return {"error": "Select a readable .pp3 profile beside the image or in a configured profile directory."}
         has_crop = _pp3_text_has_crop(pp3_text)
 
         if has_crop:
@@ -361,7 +382,7 @@ async def _render_preview(
         combined.save(combined_pp3_path)
 
     preview_name = f"{label}_{raw_path.stem}_{timestamp}.jpg"
-    preview_path = config.preview_dir / preview_name
+    preview_path = checked_write_path(config.preview_dir / preview_name, config.preview_dir)
 
     result = await run_rt_cli(
         rt_path=config.rt_cli_path,
@@ -372,23 +393,17 @@ async def _render_preview(
         jpeg_quality=jpeg_quality,
     )
 
-    # Include PP3 content in error responses for debugging
-    if not result.get("success"):
-        try:
-            result["preview_pp3_content"] = combined_pp3_path.read_text(encoding="utf-8")
-        except OSError:
-            pass
-
     # Clean up temporary profile
     try:
         combined_pp3_path.unlink(missing_ok=True)
     except OSError:
         pass
 
-    if result.get("success"):
-        result["preview_path"] = str(preview_path)
-        result["max_width"] = max_width
+    if not result.get("success"):
+        return {"error": "RawTherapee could not render the preview. Check the image and processing profile."}
 
+    result["preview_path"] = str(preview_path)
+    result["max_width"] = max_width
     return result
 
 
@@ -588,7 +603,11 @@ async def process_raw(
 
     # Check for Crop+Resize conflict (RT 5.12 bug) — text-based to avoid
     # parser crash on Locallab profiles
-    pp3_text = pp3_path.read_text(encoding="utf-8")
+    try:
+        pp3_path = checked_pp3_path(pp3_path)
+        pp3_text = pp3_path.read_text(encoding="utf-8")
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
     crop_resize_warning = _check_crop_resize_conflict_text(pp3_text)
 
     # Determine output path
@@ -601,7 +620,10 @@ async def process_raw(
     else:
         out = config.output_dir / f"{raw_path.stem}{ext}"
 
-    # Ensure output directory exists
+    try:
+        out = _checked_image_output(config, out)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
     out.parent.mkdir(parents=True, exist_ok=True)
 
     result = await run_rt_cli(
@@ -614,6 +636,8 @@ async def process_raw(
         bit_depth=bit_depth,
     )
 
+    result.pop("stdout", None)
+    result.pop("stderr", None)
     if crop_resize_warning:
         result["warning"] = crop_resize_warning
 
@@ -737,9 +761,12 @@ async def apply_template(
     templates_dir = _get_templates_dir()
 
     # Load template
-    template_path = config.custom_templates_dir / f"{template_name}.pp3"
-    if not template_path.is_file():
-        template_path = templates_dir / f"{template_name}.pp3"
+    try:
+        template_path = named_pp3_path(config.custom_templates_dir, template_name)
+        if not template_path.is_file():
+            template_path = named_pp3_path(templates_dir, template_name)
+    except ValueError as exc:
+        return {"error": str(exc)}
     if not template_path.is_file():
         return {"error": f"Template '{template_name}' not found"}
 
@@ -772,17 +799,23 @@ async def apply_template(
                 eff_h,
             )
 
-    # Save combined PP3 to a temp file
-    timestamp = int(time.time() * 1000)
-    combined_path = config.preview_dir / f"_combined_{template_name}_{timestamp}.pp3"
-    combined.save(combined_path)
-
     # Determine output path
-    out_dir = Path(output_dir) if output_dir else config.output_dir
+    try:
+        out_dir = checked_write_path(Path(output_dir) if output_dir else config.output_dir, config.output_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
     out_dir.mkdir(parents=True, exist_ok=True)
     ext_map = {"jpeg": ".jpg", "tiff": ".tif", "png": ".png"}
     ext = ext_map.get(output_format.lower(), ".jpg")
-    output_path = out_dir / f"{raw_path.stem}_{template_name}{ext}"
+    try:
+        output_path = _checked_image_output(config, out_dir / f"{raw_path.stem}_{template_name}{ext}")
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+
+    # Save combined PP3 to a temp file
+    timestamp = uuid4().hex
+    combined_path = config.preview_dir / f"_combined_{template_name}_{timestamp}.pp3"
+    combined.save(combined_path)
 
     result = await run_rt_cli(
         rt_path=rt_check,
@@ -843,23 +876,26 @@ async def adjust_profile(
     Unrecognized group names are treated as raw PP3 section names.
     Params: profile_path, adjustments, save_as
     """
-    pp3_path = Path(profile_path)
-    if not pp3_path.is_file():
-        return {"error": f"Profile not found: {profile_path}"}
+    config = get_config(ctx)
+    allowed_dirs = (config.custom_templates_dir, config.output_dir)
+    try:
+        pp3_path = checked_pp3_path(Path(profile_path), *allowed_dirs)
+        if not pp3_path.is_file():
+            return {"error": f"Profile not found: {profile_path}"}
 
-    profile = PP3Profile()
-    profile.load(pp3_path)
-
-    apply_parameters(profile, adjustments, raw_fallback=True)
-
-    if save_as:
-        output_path = pp3_path.parent / save_as
-        if not output_path.suffix:
-            output_path = output_path.with_suffix(".pp3")
-    else:
         output_path = pp3_path
+        if save_as is not None:
+            name = save_as[:-4] if save_as.lower().endswith(".pp3") else save_as
+            if Path(save_as).suffix and not save_as.lower().endswith(".pp3"):
+                return {"error": "Save as a .pp3 profile."}
+            output_path = named_pp3_path(pp3_path.parent, name)
 
-    profile.save(output_path)
+        profile = PP3Profile()
+        profile.load(pp3_path)
+        apply_parameters(profile, adjustments, raw_fallback=True)
+        _save_profile_edit(config, profile, output_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     return {
         "profile_path": str(output_path),
@@ -984,8 +1020,12 @@ async def save_template(
 
     import shutil
 
-    dest = config.custom_templates_dir / f"{name}.pp3"
-    shutil.copy2(str(pp3_path), str(dest))
+    try:
+        pp3_path = checked_pp3_path(pp3_path)
+        dest = checked_write_path(named_pp3_path(config.custom_templates_dir, name), config.custom_templates_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
+    shutil.copy2(pp3_path, dest)
 
     return {
         "template_name": name,
@@ -1059,12 +1099,16 @@ async def delete_template(ctx: Context, template_name: str) -> dict[str, Any]:
     config = get_config(ctx)
     templates_dir = _get_templates_dir()
 
+    try:
+        builtin_path = named_pp3_path(templates_dir, template_name)
+        custom_path = named_pp3_path(config.custom_templates_dir, template_name)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
     # Check if it's a built-in template
-    builtin_path = templates_dir / f"{template_name}.pp3"
     if builtin_path.is_file():
         return {"error": f"Cannot delete built-in template '{template_name}'"}
 
-    custom_path = config.custom_templates_dir / f"{template_name}.pp3"
     if not custom_path.is_file():
         return {"error": f"Custom template '{template_name}' not found"}
 
@@ -1144,7 +1188,10 @@ async def batch_process(
     base_check.load(pp3_path)
     crop_resize_warning = _check_crop_resize_conflict(base_check)
 
-    out_dir = Path(output_dir) if output_dir else config.output_dir
+    try:
+        out_dir = checked_write_path(Path(output_dir) if output_dir else config.output_dir, config.output_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Resolve device preset if specified
@@ -1185,12 +1232,16 @@ async def batch_process(
 
                 _apply_preset(combined, preset_dict)
 
-        ts = int(time.time() * 1000)
+        try:
+            output_path = _checked_image_output(config, out_dir / f"{raw_path.stem}{ext}")
+        except (ValueError, OSError, RuntimeError) as exc:
+            results.append({"file": fp, "error": str(exc)})
+            continue
+        ts = uuid4().hex
         combined_path = config.preview_dir / f"_batch_{raw_path.stem}_{ts}.pp3"
         combined.save(combined_path)
         temp_paths.append(combined_path)
 
-        output_path = out_dir / f"{raw_path.stem}{ext}"
         result = await run_rt_cli(
             rt_path=rt_check,
             input_path=raw_path,
@@ -1498,7 +1549,10 @@ async def adjust_crop_position(
     # Update profile in-place
     profile.set("Crop", "X", str(new_x))
     profile.set("Crop", "Y", str(new_y))
-    profile.save(pp3_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, pp3_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     result: dict[str, Any] = {
         "profile_path": str(pp3_path),
@@ -1738,7 +1792,10 @@ async def export_multi_device(
     if not pp3_path.is_file():
         return {"error": f"Profile not found: {profile_path}"}
 
-    out_dir = Path(output_dir) if output_dir else config.output_dir
+    try:
+        out_dir = checked_write_path(Path(output_dir) if output_dir else config.output_dir, config.output_dir)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
     out_dir.mkdir(parents=True, exist_ok=True)
 
     ext_map = {"jpeg": ".jpg", "tiff": ".tif", "png": ".png"}
@@ -1769,13 +1826,17 @@ async def export_multi_device(
 
             _apply_preset(combined, preset_dict)
 
-        ts = int(time.time() * 1000)
-        combined_path = config.preview_dir / f"_multi_{preset_name}_{ts}.pp3"
+        safe_name = preset_name.replace(" ", "_").lower()
+        try:
+            output_path = _checked_image_output(config, out_dir / f"{raw_path.stem}_{safe_name}{ext}")
+        except (ValueError, OSError, RuntimeError) as exc:
+            results.append({"device": preset_name, "error": str(exc)})
+            continue
+
+        ts = uuid4().hex
+        combined_path = config.preview_dir / f"_multi_{ts}.pp3"
         combined.save(combined_path)
         temp_paths.append(combined_path)
-
-        safe_name = preset_name.replace(" ", "_").lower()
-        output_path = out_dir / f"{raw_path.stem}_{safe_name}{ext}"
 
         result = await run_rt_cli(
             rt_path=rt_check,
@@ -2004,7 +2065,10 @@ async def interpolate_profiles(
 
     interpolated = PP3Profile.interpolate(prof_a, prof_b, factor)
 
-    output_path = config.output_dir / f"{output_name}.pp3"
+    try:
+        output_path = named_pp3_path(config.output_dir, output_name)
+    except ValueError as exc:
+        return {"error": str(exc)}
     output_path.parent.mkdir(parents=True, exist_ok=True)
     interpolated.save(output_path)
 
@@ -2177,7 +2241,10 @@ async def add_luminance_adjustment(
         return {"error": str(exc)}
 
     out_path = Path(save_as) if save_as else path
-    profile.save(out_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     spot_info = read_spot(profile, idx)
     return {
@@ -2380,7 +2447,10 @@ async def adjust_local_spot(
         return {"error": f"Spot index {spot_index} not found (total: {get_spot_count(profile)})"}
 
     out_path = Path(save_as) if save_as else path
-    profile.save(out_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     spot = read_spot(profile, spot_index)
     return {
@@ -2416,7 +2486,10 @@ async def remove_local_adjustment(
         return {"error": f"Spot index {spot_index} not found (total: {old_count})"}
 
     out_path = Path(save_as) if save_as else path
-    profile.save(out_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     return {
         "profile_path": str(out_path),
@@ -2554,7 +2627,10 @@ async def apply_local_preset(
         return {"error": str(exc)}
 
     out_path = Path(save_as) if save_as else path
-    profile.save(out_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     # Read back the spots we just added
     spots: list[dict[str, Any]] = []
@@ -2630,7 +2706,10 @@ async def apply_lens_correction(
     profile.set("LensProfile", "UseCA", str(correct_ca).lower())
 
     out_path = Path(save_as) if save_as else pp3_path
-    profile.save(out_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     result: dict[str, Any] = {
         "profile_path": str(out_path),
@@ -2787,7 +2866,10 @@ async def apply_lut(
     profile.set("Film Simulation", "Strength", str(strength))
 
     out_path = Path(save_as) if save_as else pp3_path
-    profile.save(out_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, out_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     result: dict[str, Any] = {
         "profile_path": str(out_path),
@@ -3039,12 +3121,15 @@ async def update_base_profile(
 
     # Resolve the PP3 file for the named profile (custom only — built-ins are read-only)
     if Path(profile_name).is_file():
-        pp3_path = Path(profile_name).resolve()
+        pp3_path = Path(profile_name)
     else:
-        custom_p = config.custom_templates_dir / f"{profile_name}.pp3"
+        try:
+            custom_p = named_pp3_path(config.custom_templates_dir, profile_name)
+        except ValueError as exc:
+            return {"error": str(exc)}
         if not custom_p.is_file():
             # Check if it's a built-in
-            builtin_p = templates_dir / f"{profile_name}.pp3"
+            builtin_p = named_pp3_path(templates_dir, profile_name)
             if builtin_p.is_file():
                 return {
                     "error": f"'{profile_name}' is a built-in template and cannot be modified.",
@@ -3056,7 +3141,10 @@ async def update_base_profile(
     profile = PP3Profile()
     profile.load(pp3_path)
     apply_parameters(profile, adjustments, raw_fallback=True)
-    profile.save(pp3_path)
+    try:
+        _save_profile_edit(get_config(ctx), profile, pp3_path)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     result: dict[str, Any] = {
         "profile_name": profile_name,
@@ -3126,12 +3214,15 @@ async def strip_metadata(
     if not path.is_file():
         return {"error": f"File not found: {file_path}"}
 
-    out = Path(output_path) if output_path else path
+    try:
+        out = _checked_image_output(get_config(ctx), Path(output_path) if output_path else path, jpeg_only=True)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     try:
         return await asyncio.to_thread(
             _strip_metadata,
-            path,
+            path.resolve(),
             out,
             strip_gps=strip_gps,
             strip_camera_serial=strip_camera_serial,
@@ -3174,12 +3265,15 @@ async def set_metadata(
     if not any([copyright, artist, description, keywords]):
         return {"error": "At least one of copyright, artist, description, or keywords must be provided."}
 
-    out = Path(output_path) if output_path else path
+    try:
+        out = _checked_image_output(get_config(ctx), Path(output_path) if output_path else path, jpeg_only=True)
+    except (ValueError, OSError, RuntimeError) as exc:
+        return {"error": str(exc)}
 
     try:
         return await asyncio.to_thread(
             _set_metadata,
-            path,
+            path.resolve(),
             out,
             copyright=copyright,
             artist=artist,

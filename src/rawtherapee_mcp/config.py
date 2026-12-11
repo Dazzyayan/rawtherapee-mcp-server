@@ -250,6 +250,7 @@ def load_config() -> RTConfig:
 
     # Ensure output directories exist
     output_dir.mkdir(parents=True, exist_ok=True)
+    preview_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     custom_templates_dir.mkdir(parents=True, exist_ok=True)
 
     # Resolve all paths to canonical form (avoids 8.3 short names on Windows)

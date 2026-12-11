@@ -15,7 +15,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from rawtherapee_mcp.pp3_parser import PP3Profile
+from rawtherapee_mcp.pp3_parser import PP3Profile, checked_write_path, named_pp3_path
 
 logger = logging.getLogger("rawtherapee_mcp")
 
@@ -28,7 +28,7 @@ def _hierarchy_path(custom_templates_dir: Path) -> Path:
 
 
 def _generated_dir(custom_templates_dir: Path) -> Path:
-    d = custom_templates_dir / _GENERATED_DIRNAME
+    d = checked_write_path(custom_templates_dir / _GENERATED_DIRNAME, custom_templates_dir)
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -51,7 +51,7 @@ def load_hierarchy(custom_templates_dir: Path) -> dict[str, Any]:
 
 def save_hierarchy(custom_templates_dir: Path, hierarchy: dict[str, Any]) -> None:
     """Persist the hierarchy index to disk."""
-    path = _hierarchy_path(custom_templates_dir)
+    path = checked_write_path(_hierarchy_path(custom_templates_dir), custom_templates_dir)
     path.write_text(json.dumps(hierarchy, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -63,7 +63,7 @@ def _apply_raw_overrides(profile: PP3Profile, overrides: dict[str, dict[str, str
 
 
 def _variant_pp3_path(custom_templates_dir: Path, variant_name: str) -> Path:
-    return _generated_dir(custom_templates_dir) / f"{variant_name}.pp3"
+    return named_pp3_path(_generated_dir(custom_templates_dir), variant_name)
 
 
 def create_variant(

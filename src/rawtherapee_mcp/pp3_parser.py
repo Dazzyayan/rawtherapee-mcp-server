@@ -11,6 +11,38 @@ from pathlib import Path
 from typing import Any
 
 
+def checked_write_path(path: Path, *directories: Path) -> Path:
+    """Reject writes through links or outside the configured directories."""
+    if path.is_symlink():
+        raise ValueError("Cannot write through a symbolic link.")
+    resolved = path.resolve()
+    if directories and not any(resolved.is_relative_to(directory.resolve()) for directory in directories):
+        raise ValueError("Write path is outside the configured directories.")
+    if resolved.is_file() and resolved.stat().st_nlink > 1:
+        raise ValueError("Cannot overwrite a file with multiple hard links.")
+    return resolved
+
+
+def checked_pp3_path(path: Path, *directories: Path) -> Path:
+    """Resolve a profile path and enforce its extension and any allowed directories."""
+    resolved = path.resolve()
+    if path.suffix.lower() != ".pp3" or resolved.suffix.lower() != ".pp3":
+        raise ValueError("Expected a .pp3 profile path.")
+    if directories and not any(resolved.is_relative_to(directory.resolve()) for directory in directories):
+        raise ValueError("Profile path is outside the allowed directories.")
+    return resolved
+
+
+def named_pp3_path(directory: Path, name: str) -> Path:
+    """Map a profile name to a direct child of the given directory."""
+    if not name or name in {".", ".."} or any(char in name for char in ("/", "\\", ":", "\x00")):
+        raise ValueError("Profile names must be plain file names.")
+    path = directory / f"{name}.pp3"
+    if path.is_symlink():
+        raise ValueError("Profile names cannot point to symbolic links.")
+    return path
+
+
 class PP3Profile:
     """Read, write, and manipulate RawTherapee PP3 processing profiles."""
 
@@ -26,7 +58,7 @@ class PP3Profile:
         Raises:
             FileNotFoundError: If the file does not exist.
         """
-        self.loads(path.read_text(encoding="utf-8"))
+        self.loads(checked_pp3_path(path).read_text(encoding="utf-8"))
 
     def loads(self, text: str) -> None:
         """Parse PP3 content from a string.
@@ -62,7 +94,8 @@ class PP3Profile:
         Args:
             path: Path to write the PP3 file.
         """
-        path.write_text(self.dumps(), encoding="utf-8")
+        checked_pp3_path(path)
+        checked_write_path(path).write_text(self.dumps(), encoding="utf-8")
 
     def dumps(self) -> str:
         """Serialize the profile to a PP3 string.
